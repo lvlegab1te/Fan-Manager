@@ -12,10 +12,11 @@ cp ./Logger.py /etc/fan-manager/bin/
 cp ./fan-manager.service /etc/systemd/system/
 
 # Ensure Permissions
-chmod 774 /etc/fan-manager/bin/fan-manager.py
+chmod 755 /etc/fan-manager/bin/fan-manager.py
 
 ## Create link in bin
-ln -s /etc/fan-manager/bin/fan-manager.py /usr/bin/fan-manager
+ln -sf /etc/fan-manager/bin/fan-manager.py /usr/bin/fan-manager
 
 ## Enable Service
+systemctl daemon-reload
 systemctl enable /etc/systemd/system/fan-manager.service

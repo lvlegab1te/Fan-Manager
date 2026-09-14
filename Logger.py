@@ -8,7 +8,10 @@ class Logger:
         self._maxFileSize = int(maxFileSize)
         self._filePath = filePath
         self._fileName = fileName
-        self.logFile = open(f"{self._filePath}{self._fileName}", 'a+')
+        self.logFile = open(self._logPath(), 'a+')
+
+    def _logPath(self, suffix=""):
+        return os.path.join(self._filePath, f"{self._fileName}{suffix}")
 
     def write(self, message, startWith = "datetime",  endWith = "\n"):
         self.CheckFile()
@@ -29,23 +32,20 @@ class Logger:
         self.logFile.flush()
 
     def CheckFile(self):
-        file_size = os.path.getsize(f"{self._filePath}{self._fileName}")
+        file_size = os.path.getsize(self._logPath())
         if (file_size > (self._maxFileSize * 1024 * 1024)):
             self.logFile.close()
-            now = datetime.now()
-            formatted_date = now.strftime('%Y%m%d')
-            count = 0
             i = self._logsToKeep
             while i > 0:
-                if (os.path.exists(f"{self._filePath}{self._fileName}{i}")):
+                if (os.path.exists(self._logPath(i))):
                     if (i == self._logsToKeep):
-                        os.remove(f"{self._filePath}{self._fileName}{i}")
+                        os.remove(self._logPath(i))
                     else:
-                        os.rename(f"{self._filePath}{self._fileName}{i}",f"{self._filePath}{self._fileName}{i+1}")
+                        os.rename(self._logPath(i), self._logPath(i+1))
                 i = i-1
-            
-            os.rename(f"{self._filePath}{self._fileName}", f"{self._filePath}{self._fileName}{count+1}")
-            logFile = open(f"{self._filePath}{self._fileName}", 'a+')
+
+            os.rename(self._logPath(), self._logPath(1))
+            self.logFile = open(self._logPath(), 'a+')
 
 
     def Dispose(self):

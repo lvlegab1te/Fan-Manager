@@ -15,7 +15,7 @@ This will create the directories
 
 copy the files into place from the cloned repo
 
-symlink the service file into /etc/systemd/system/ and enable it
+copy the service file into /etc/systemd/system/ and enable it
 
 Configure via /etc/fan-manager/conf.d/default.conf
 then start with
