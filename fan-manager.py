@@ -11,6 +11,7 @@ import configparser
 import glob
 import logging
 import logging.handlers
+import math
 import os
 import shutil
 import signal
@@ -31,7 +32,7 @@ SENSOR_FAILURE_LIMIT = 10   # failed temperature reads in a row before giving up
 CPU_HWMON_NAMES = ("coretemp", "k10temp", "zenpower")
 CONTROL_TYPES = ("TargetTempWithBuffer", "TempMap")
 TEMP_CALCULATIONS = ("Max", "Avg")
-SHIFT_BY = ("distance", "one")
+SHIFT_BY = ("pi", "distance", "one")
 
 log = logging.getLogger("fan-manager")
 stats_log = logging.getLogger("fan-manager.stats")
@@ -218,6 +219,54 @@ def target_temp_speed(temp, current_speed, settings):
     return clamp(current_speed, settings.min_fan_speed)
 
 
+class PIController:
+    """Proportional-integral fan control towards TargetTemp.
+
+    The error is measured from the edge of the TargetTemp +/- Buffer band, so inside the band
+    the fan speed holds steady and the integral term keeps whatever speed the current load
+    needs. Readings are smoothed first, since Max-of-cores readings jump around a lot.
+    """
+
+    def __init__(self, settings):
+        self.target = settings.target_temp
+        self.buffer = settings.buffer
+        self.kp = settings.kp
+        self.ki = settings.ki
+        self.min_speed = settings.min_fan_speed
+        self.dt = settings.poll_interval
+        self.alpha = self.dt / (settings.smoothing + self.dt)
+        self.smoothed = None
+        self.integral = None
+
+    def reset(self):
+        """Start again from the fans' actual speed, e.g. after the BMC had control."""
+        self.integral = None
+
+    def update(self, temp, current_speed):
+        if self.smoothed is None:
+            self.smoothed = float(temp)
+        else:
+            self.smoothed += self.alpha * (temp - self.smoothed)
+
+        error = self.smoothed - self.target
+        if abs(error) <= self.buffer:
+            error = 0.0
+        else:
+            error -= math.copysign(self.buffer, error)
+
+        # After startup or a reset, the integral starts from the fans' actual speed
+        if self.integral is None:
+            self.integral = clamp(current_speed, self.min_speed)
+
+        # Anti-windup: stop integrating while the output is pinned at a limit
+        integral = self.integral + self.ki * error * self.dt
+        output = self.kp * error + integral
+        if not ((output > 100 and error > 0) or (output < self.min_speed and error < 0)):
+            self.integral = clamp(integral, self.min_speed)
+
+        return int(round(clamp(self.kp * error + self.integral, self.min_speed)))
+
+
 def temp_map_speed(temp, temp_map, settings):
     """Look up the fan curve: use the entry for the highest mapped temp <= temp."""
     keys = sorted(temp_map)
@@ -291,6 +340,16 @@ def load_settings(path, control_type=None, temp_calculation=None):
             raise ConfigError(f"[{section}] {key} must be between {low} and {high}, got {value}")
         return value
 
+    def number(section, key, low, high, fallback=_REQUIRED):
+        value = raw(section, key, fallback)
+        try:
+            value = float(value)
+        except ValueError:
+            raise ConfigError(f"[{section}] {key} must be a number, got {value!r}")
+        if not low <= value <= high:
+            raise ConfigError(f"[{section}] {key} must be between {low} and {high}, got {value}")
+        return value
+
     def choice(section, key, choices, override=None, fallback=_REQUIRED):
         value = override or raw(section, key, fallback)
         for c in choices:
@@ -318,6 +377,12 @@ def load_settings(path, control_type=None, temp_calculation=None):
         s.target_temp = integer("TargetTempWithBuffer", "TargetTemp", 20, 100)
         s.buffer = integer("TargetTempWithBuffer", "Buffer", 0, 20)
         s.shift_by = choice("TargetTempWithBuffer", "ShiftBy", SHIFT_BY, fallback="distance")
+        if s.shift_by == "pi":
+            s.kp = number("TargetTempWithBuffer", "Kp", 0, 50, fallback="5")
+            s.ki = number("TargetTempWithBuffer", "Ki", 0, 5, fallback="0.08")
+            s.smoothing = number("TargetTempWithBuffer", "Smoothing", 0, 600, fallback="10")
+            if s.kp == 0 and s.ki == 0:
+                raise ConfigError("[TargetTempWithBuffer] Kp and Ki can not both be 0")
         if s.target_temp + s.buffer >= s.high_temp_cutoff:
             raise ConfigError("[TargetTempWithBuffer] TargetTemp + Buffer must be below "
                               "[System] HighTempCutOff")
@@ -415,6 +480,8 @@ class FanManager:
         self.resume_below = settings.high_temp_cutoff - settings.cutoff_hysteresis
         self.in_cutoff = False
         self.sensor_failures = 0
+        self.pi = (PIController(settings) if settings.control_type == "TargetTempWithBuffer"
+                   and settings.shift_by == "pi" else None)
 
     def start(self):
         source, paths = find_temp_sensors()
@@ -443,6 +510,8 @@ class FanManager:
         if self.sensor_failures:
             log.info("Temperature readings restored, resuming control")
             self.sensor_failures = 0
+            if self.pi:
+                self.pi.reset()
 
         self.daily.add(temp)
         self.recent.add(temp)
@@ -456,6 +525,8 @@ class FanManager:
             log.info("Temp %s back to %s or below, resuming manual control at 100%%",
                      temp, self.resume_below)
             controller.take_control(100)
+            if self.pi:
+                self.pi.reset()
 
         if self.in_cutoff:
             self._hand_to_bmc()
@@ -463,12 +534,17 @@ class FanManager:
         else:
             if s.control_type == "TargetTempWithBuffer":
                 baseline = controller.speed if controller.speed is not None else s.startup_speed
-                wanted = target_temp_speed(temp, baseline, s)
+                if self.pi:
+                    wanted = self.pi.update(temp, baseline)
+                else:
+                    wanted = target_temp_speed(temp, baseline, s)
             else:
                 wanted = temp_map_speed(temp, s.temp_map, s)
             controller.apply(wanted)
             status = (f"Fan Speed: {controller.speed}%" if controller.speed is not None
                       else "Fan Speed: unknown")
+            if self.pi:
+                status += f"\tSmoothed: {self.pi.smoothed:.1f}"
 
         log.info("Temp: %s\t%s\t24hr Avg: %s\t%s Avg: %s",
                  temp, status, self.daily.value, self.recent_label, self.recent.value)

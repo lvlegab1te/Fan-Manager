@@ -85,9 +85,25 @@ removes the old files from there and moves the program to `/opt/fan-manager/`. N
 else is needed.
 
 # Control types
-- **TargetTempWithBuffer**: raises or lowers the fan speed each poll to hold
-  `TargetTemp` +/- `Buffer`.
+- **TargetTempWithBuffer**: adjusts the fan speed to hold `TargetTemp` +/- `Buffer`.
+  `ShiftBy` picks how:
+  - `pi` (default): a PI controller. It reacts in proportion to how far the temperature is
+    outside the buffer (`Kp`) and builds up the speed the load needs over time (`Ki`), so
+    it settles instead of swinging back and forth. Readings are smoothed first
+    (`Smoothing`). The defaults are a starting point; see tuning below.
+  - `distance` / `one`: the original behaviour, changing the speed every poll by the
+    degrees outside the buffer, or by 1%.
 - **TempMap**: a fan curve read from a `temp,fanspeed` file (see `conf.d/default.tm`).
+
+## Tuning the PI controller
+Watch `/var/log/fan-manager/fan-manager.log` under a typical load, then:
+- Fan speed swinging up and down, or temperature overshooting the target: lower `Ki` first,
+  then `Kp`.
+- Temperature slow to come back to the target after a load change: raise `Ki`.
+- Fans reacting too slowly to sudden heat: raise `Kp` or lower `Smoothing`.
+- Fan speed jittering by a few % all the time: raise `Smoothing` or `Buffer`.
+
+Change one value at a time and give each change several minutes.
 
 # Safety
 - Fan control is handed back to the BMC whenever the service stops, including on a crash,

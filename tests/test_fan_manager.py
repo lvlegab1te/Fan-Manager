@@ -75,6 +75,89 @@ class TargetTempSpeedTest(unittest.TestCase):
         self.assertEqual(fm.target_temp_speed(30, 20, self.settings()), 15)
 
 
+def pi_settings(**overrides):
+    s = SimpleNamespace(target_temp=55, buffer=1, kp=5, ki=0.08, smoothing=0,
+                        min_fan_speed=15, poll_interval=2)
+    for key, value in overrides.items():
+        setattr(s, key, value)
+    return s
+
+
+class PIControllerTest(unittest.TestCase):
+    def run_pi(self, pi, temps, speed):
+        """Feed temps, sending each output back as the current speed (as the loop does)."""
+        outputs = []
+        for temp in temps:
+            speed = pi.update(temp, speed)
+            outputs.append(speed)
+        return outputs
+
+    def test_in_buffer_holds_speed(self):
+        pi = fm.PIController(pi_settings())
+        self.assertEqual(self.run_pi(pi, [54, 55, 56, 55], 40), [40, 40, 40, 40])
+
+    def test_proportional_and_integral(self):
+        pi = fm.PIController(pi_settings())
+        # 3 degrees outside the band: P adds 15 at once, I adds 0.48 per poll (0.08*3*2)
+        self.assertEqual(self.run_pi(pi, [59], 40), [55])
+        outputs = self.run_pi(pi, [59] * 10, 55)
+        self.assertEqual(outputs[-1], 60)
+        self.assertEqual(outputs, sorted(outputs))   # rises steadily, no jumps back
+
+    def test_integral_holds_after_returning_to_band(self):
+        pi = fm.PIController(pi_settings())
+        self.run_pi(pi, [59] * 20, 40)
+        held = pi.update(55, 0)
+        # back in band: the P part drops away, the speed the integral built up stays
+        self.assertGreater(held, 40)
+        self.assertEqual(self.run_pi(pi, [55] * 5, held), [held] * 5)
+
+    def test_cooling_lowers_speed(self):
+        pi = fm.PIController(pi_settings())
+        outputs = self.run_pi(pi, [50] * 10, 60)
+        self.assertLess(outputs[-1], 40)
+        self.assertEqual(outputs, sorted(outputs, reverse=True))
+
+    def test_clamped_to_limits(self):
+        pi = fm.PIController(pi_settings())
+        self.assertEqual(self.run_pi(pi, [80] * 3, 90)[-1], 100)
+        pi = fm.PIController(pi_settings())
+        self.assertEqual(self.run_pi(pi, [30] * 3, 20)[-1], 15)
+
+    def test_anti_windup(self):
+        pi = fm.PIController(pi_settings())
+        self.run_pi(pi, [80] * 500, 90)               # pinned at 100% for a long time
+        self.assertLessEqual(pi.integral, 100)
+        # once it cools to just below the band the speed drops right away, not after
+        # unwinding a huge integral
+        self.assertLess(pi.update(53, 100), 100)
+
+    def test_reset_starts_from_actual_speed(self):
+        pi = fm.PIController(pi_settings())
+        self.run_pi(pi, [59] * 20, 40)
+        pi.reset()
+        # e.g. resuming at 100% after a cutoff: continue from 100, not the old integral
+        self.assertEqual(pi.update(55, 100), 100)
+        self.assertEqual(pi.integral, 100)
+
+    def test_failed_command_does_not_reset(self):
+        pi = fm.PIController(pi_settings())
+        pi.update(59, 40)
+        integral = pi.integral
+        pi.update(55, 40)          # speed command failed, so fans still report 40
+        self.assertEqual(pi.integral, integral)
+
+    def test_smoothing(self):
+        pi = fm.PIController(pi_settings(smoothing=8))    # alpha = 2 / (8 + 2) = 0.2
+        pi.update(55, 40)
+        pi.update(65, 40)
+        self.assertAlmostEqual(pi.smoothed, 57.0)
+        raw = fm.PIController(pi_settings())
+        raw.update(55, 40)
+        raw.update(65, 40)
+        self.assertEqual(raw.smoothed, 65.0)
+
+
 class TempMapTest(TempDirTest):
     settings = SimpleNamespace(min_fan_speed=10)
     temp_map = {40: 20, 50: 40, 60: 80}
@@ -140,6 +223,21 @@ class SettingsTest(TempDirTest):
             with self.subTest(new=new):
                 with self.assertRaises(fm.ConfigError):
                     fm.load_settings(self.config({old: new}))
+
+    def test_pi_settings(self):
+        s = fm.load_settings(self.config({"ShiftBy = distance": "ShiftBy = pi"}))
+        self.assertEqual((s.shift_by, s.kp, s.ki, s.smoothing), ("pi", 5.0, 0.08, 10.0))
+        s = fm.load_settings(self.config({"ShiftBy = distance": "ShiftBy = PI\nKp = 2.5\nKi = 0"}))
+        self.assertEqual((s.kp, s.ki), (2.5, 0.0))
+        for extra in ("Kp = 0\nKi = 0", "Kp = -1", "Ki = fast", "Smoothing = nan", "Kp = inf"):
+            with self.subTest(extra=extra):
+                with self.assertRaises(fm.ConfigError):
+                    fm.load_settings(self.config({"ShiftBy = distance": "ShiftBy = pi\n" + extra}))
+
+    def test_default_config_uses_pi(self):
+        path = os.path.join(os.path.dirname(__file__), "..", "conf.d", "default.conf")
+        s = fm.load_settings(path)
+        self.assertEqual((s.shift_by, s.kp, s.ki, s.smoothing), ("pi", 5.0, 0.08, 10.0))
 
     def test_missing_option(self):
         with self.assertRaises(fm.ConfigError):
@@ -289,6 +387,23 @@ class FanManagerLoopTest(unittest.TestCase):
         self.assertEqual(self.poll(59), [33])      # 3 above the band
         self.assertEqual(self.poll(50), [29])      # 4 below the band
         self.assertEqual(self.manager.daily.value, 54.67)
+
+    def test_pi_mode_in_loop(self):
+        self.make(shift_by="pi", kp=5, ki=0.08, smoothing=0)
+        self.ipmi.take()
+        self.assertEqual(self.poll(55), [])        # in band: holds startup speed
+        self.assertEqual(self.poll(59), [45])      # P: 3 degrees * 5 = +15
+        self.assertEqual(self.poll(55), [30])      # back in band: P part gone, small I gain kept
+        self.assertGreater(self.manager.pi.integral, 30)
+
+    def test_pi_resumes_from_100_after_cutoff(self):
+        self.make(shift_by="pi", kp=5, ki=0.08, smoothing=0)
+        self.ipmi.take()
+        self.poll(66)
+        self.assertEqual(self.poll(60), ["manual", 100])
+        commands = self.poll(*[52] * 20)
+        self.assertEqual(commands, sorted(commands, reverse=True))   # steady ramp down
+        self.assertLess(self.controller.speed, 90)
 
     def test_temp_map_follows_curve(self):
         self.make(control_type="TempMap", temp_map={40: 20, 50: 40, 60: 80})
