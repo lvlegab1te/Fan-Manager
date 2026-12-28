@@ -10,7 +10,8 @@ Type=notify
 NotifyAccess=main
 WorkingDirectory=/etc/fan-manager
 ExecStart=/usr/bin/python3 /usr/bin/fan-manager
-# Always hand fan control back to the BMC, however the process ended (crash, kill, watchdog)
+# Always hand fan control back to the BMC, however the process ended (crash, kill, watchdog).
+# install.sh rewrites the ipmitool path to match this system.
 ExecStopPost=-/usr/bin/ipmitool raw 0x30 0x30 0x01 0x01
 Restart=on-failure
 RestartSec=10
@@ -23,7 +24,9 @@ NoNewPrivileges=yes
 ProtectSystem=strict
 ProtectHome=yes
 PrivateTmp=yes
-# Update this if you change LogDirectory/StatsDirectory in the config
+# If you change LogDirectory/StatsDirectory in the config, add the new folder with a drop-in:
+#   sudo systemctl edit fan-manager    ->   [Service]  ReadWritePaths=/your/folder
+# Don't edit this file: install.sh replaces it on every install/upgrade.
 ReadWritePaths=/var/log/fan-manager
 
 [Install]

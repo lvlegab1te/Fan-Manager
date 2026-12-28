@@ -26,6 +26,7 @@ IPMI_ENABLE_AUTO = ["ipmitool", "raw", "0x30", "0x30", "0x01", "0x01"]
 IPMI_SET_SPEED = ["ipmitool", "raw", "0x30", "0x30", "0x02", "0xff"]
 IPMI_TIMEOUT = 10           # seconds before an ipmitool call is abandoned
 WATCHDOG_PING_EVERY = 5     # seconds between systemd watchdog pings while sleeping
+SENSOR_FAILURE_LIMIT = 10   # failed temperature reads in a row before giving up and exiting
 
 CPU_HWMON_NAMES = ("coretemp", "k10temp", "zenpower")
 CONTROL_TYPES = ("TargetTempWithBuffer", "TempMap")
@@ -99,8 +100,8 @@ def run_ipmi(cmd):
 class FanController:
     """Tracks what the BMC has actually been told. None means unknown."""
 
-    def __init__(self, run=run_ipmi):
-        self._run = run
+    def __init__(self, run=None):
+        self._run = run or run_ipmi
         self.manual = None
         self.speed = None
 
@@ -112,6 +113,7 @@ class FanController:
 
     def take_control(self, speed):
         """Switch to manual control and always send a speed, so state is known."""
+        self.speed = None   # unknown until the speed command succeeds
         if not self._run(IPMI_ENABLE_MANUAL):
             self.manual = None
             return False
@@ -125,6 +127,7 @@ class FanController:
             self.speed = None
             return True
         self.manual = None
+        self.speed = None
         return False
 
     def apply(self, speed):
@@ -261,7 +264,8 @@ _REQUIRED = object()
 
 
 def load_settings(path, control_type=None, temp_calculation=None):
-    cp = configparser.ConfigParser()
+    # No interpolation: a literal % in a value (e.g. a file name) must not break parsing
+    cp = configparser.ConfigParser(interpolation=None)
     try:
         with open(path) as f:
             cp.read_file(f)
@@ -398,40 +402,63 @@ def parse_args(argv=None):
     return parser.parse_args(argv)
 
 
-def run(s, controller):
-    daily = RollingAverage(round(86400 / s.poll_interval))
-    recent = RollingAverage(round(s.recent_time / s.poll_interval))
-    recent_label = format_duration(s.recent_time)
-    resume_below = s.high_temp_cutoff - s.cutoff_hysteresis
+class FanManager:
+    """The control loop's state. poll() runs one temperature check and fan update."""
 
-    source, paths = find_temp_sensors()
-    log.info("Starting Fan Manager: %s control, %s temp from %d %s sensor(s)",
-             s.control_type, s.temp_calculation, len(paths), source)
+    def __init__(self, settings, controller, read_temp=None):
+        self.s = settings
+        self.controller = controller
+        self.read_temp = read_temp or (lambda: read_cpu_temp(settings.temp_calculation))
+        self.daily = RollingAverage(round(86400 / settings.poll_interval))
+        self.recent = RollingAverage(round(settings.recent_time / settings.poll_interval))
+        self.recent_label = format_duration(settings.recent_time)
+        self.resume_below = settings.high_temp_cutoff - settings.cutoff_hysteresis
+        self.in_cutoff = False
+        self.sensor_failures = 0
 
-    if not controller.take_control(s.startup_speed):
-        log.error("Could not take manual fan control at startup, will retry")
-    sd_notify("READY=1")
+    def start(self):
+        source, paths = find_temp_sensors()
+        log.info("Starting Fan Manager: %s control, %s temp from %d %s sensor(s)",
+                 self.s.control_type, self.s.temp_calculation, len(paths), source)
+        if not self.controller.take_control(self.s.startup_speed):
+            log.error("Could not take manual fan control at startup, will retry")
 
-    in_cutoff = False
-    while True:
-        sleep_with_watchdog(s.poll_interval)
-        temp = read_cpu_temp(s.temp_calculation)
-        daily.add(temp)
-        recent.add(temp)
+    def _hand_to_bmc(self):
+        if self.controller.manual is not False:
+            self.controller.release()
 
-        if not in_cutoff and temp > s.high_temp_cutoff:
-            in_cutoff = True
+    def poll(self):
+        s, controller = self.s, self.controller
+        try:
+            temp = self.read_temp()
+        except RuntimeError as e:
+            self.sensor_failures += 1
+            if self.sensor_failures >= SENSOR_FAILURE_LIMIT:
+                raise RuntimeError(f"Temperature unreadable for {self.sensor_failures} polls "
+                                   f"in a row: {e}") from e
+            log.error("Can not read temperature (%d/%d): %s - fan control is with the BMC",
+                      self.sensor_failures, SENSOR_FAILURE_LIMIT, e)
+            self._hand_to_bmc()
+            return
+        if self.sensor_failures:
+            log.info("Temperature readings restored, resuming control")
+            self.sensor_failures = 0
+
+        self.daily.add(temp)
+        self.recent.add(temp)
+
+        if not self.in_cutoff and temp > s.high_temp_cutoff:
+            self.in_cutoff = True
             log.warning("Temp %s above HighTempCutOff %s, handing fan control to the BMC "
-                        "until it drops to %s", temp, s.high_temp_cutoff, resume_below)
-        elif in_cutoff and temp <= resume_below:
-            in_cutoff = False
+                        "until it drops to %s", temp, s.high_temp_cutoff, self.resume_below)
+        elif self.in_cutoff and temp <= self.resume_below:
+            self.in_cutoff = False
             log.info("Temp %s back to %s or below, resuming manual control at 100%%",
-                     temp, resume_below)
+                     temp, self.resume_below)
             controller.take_control(100)
 
-        if in_cutoff:
-            if controller.manual is not False:
-                controller.release()
+        if self.in_cutoff:
+            self._hand_to_bmc()
             status = "BMC control"
         else:
             if s.control_type == "TargetTempWithBuffer":
@@ -440,12 +467,22 @@ def run(s, controller):
             else:
                 wanted = temp_map_speed(temp, s.temp_map, s)
             controller.apply(wanted)
-            status = f"Fan Speed: {controller.speed}%" if controller.speed is not None else "Fan Speed: unknown"
+            status = (f"Fan Speed: {controller.speed}%" if controller.speed is not None
+                      else "Fan Speed: unknown")
 
         log.info("Temp: %s\t%s\t24hr Avg: %s\t%s Avg: %s",
-                 temp, status, daily.value, recent_label, recent.value)
+                 temp, status, self.daily.value, self.recent_label, self.recent.value)
         if s.collect_stats:
             stats_log.info("%s,%s", controller.speed if controller.manual else "", temp)
+
+
+def run(settings, controller):
+    manager = FanManager(settings, controller)
+    manager.start()
+    sd_notify("READY=1")
+    while True:
+        sleep_with_watchdog(settings.poll_interval)
+        manager.poll()
 
 
 def main(argv=None):

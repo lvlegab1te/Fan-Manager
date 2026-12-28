@@ -1,4 +1,5 @@
 import importlib.util
+import logging
 import os
 import tempfile
 import textwrap
@@ -9,6 +10,7 @@ _spec = importlib.util.spec_from_file_location(
     "fan_manager", os.path.join(os.path.dirname(__file__), "..", "fan-manager.py"))
 fm = importlib.util.module_from_spec(_spec)
 _spec.loader.exec_module(fm)
+fm.log.addHandler(logging.NullHandler())   # keep test output quiet
 
 BASE_CONFIG = """
 [System]
@@ -190,6 +192,20 @@ class FanControllerTest(unittest.TestCase):
         self.assertFalse(self.controller.release())
         self.assertIsNone(self.controller.manual)
 
+    def test_take_control_forgets_stale_speed(self):
+        # A failed release, then enable succeeds but the speed command fails: the old
+        # speed must not be trusted, or the next apply() of that speed sends nothing.
+        self.controller.take_control(40)
+        self.fail.add(fm.IPMI_ENABLE_AUTO[-1])
+        self.controller.release()
+        self.fail = {"0x28"}
+        self.controller.apply(40)
+        self.assertEqual((self.controller.manual, self.controller.speed), (True, None))
+        self.fail = set()
+        self.calls.clear()
+        self.controller.apply(40)
+        self.assertEqual(self.calls, ["0x28"])
+
 
 class RollingAverageTest(unittest.TestCase):
     def test_window(self):
@@ -205,6 +221,199 @@ class FormatDurationTest(unittest.TestCase):
         self.assertEqual(fm.format_duration(3600), "1hr")
         self.assertEqual(fm.format_duration(1800), "30min")
         self.assertEqual(fm.format_duration(45), "45s")
+
+
+class FakeIpmi:
+    """Records fan commands as readable strings: 'manual', 'auto' or a speed number."""
+
+    def __init__(self):
+        self.calls = []
+        self.fail_speeds = False
+
+    def __call__(self, cmd):
+        if cmd == fm.IPMI_ENABLE_MANUAL:
+            self.calls.append("manual")
+        elif cmd == fm.IPMI_ENABLE_AUTO:
+            self.calls.append("auto")
+        else:
+            self.calls.append(int(cmd[-1], 16))
+            return not self.fail_speeds
+        return True
+
+    def take(self):
+        calls, self.calls = self.calls, []
+        return calls
+
+
+def loop_settings(**overrides):
+    s = SimpleNamespace(
+        temp_calculation="Max", high_temp_cutoff=65, cutoff_hysteresis=5,
+        min_fan_speed=15, startup_speed=30, poll_interval=2, recent_time=3600,
+        control_type="TargetTempWithBuffer", target_temp=55, buffer=1, shift_by="distance",
+        collect_stats=False)
+    for key, value in overrides.items():
+        setattr(s, key, value)
+    return s
+
+
+class FanManagerLoopTest(unittest.TestCase):
+    def make(self, **overrides):
+        self.ipmi = FakeIpmi()
+        self.controller = fm.FanController(self.ipmi)
+        self.temps = []
+
+        def read_temp():
+            value = self.temps.pop(0)
+            if isinstance(value, Exception):
+                raise value
+            return value
+        self.manager = fm.FanManager(loop_settings(**overrides), self.controller, read_temp)
+        self.manager.start()
+        return self.manager
+
+    def poll(self, *temps):
+        """Run one poll per temp and return the fan commands sent."""
+        self.temps.extend(temps)
+        for _ in temps:
+            self.manager.poll()
+        return self.ipmi.take()
+
+    def test_startup_takes_control_at_startup_speed(self):
+        self.make()
+        self.assertEqual(self.ipmi.take(), ["manual", 30])
+
+    def test_target_temp_adjusts_speed(self):
+        self.make()
+        self.ipmi.take()
+        self.assertEqual(self.poll(55), [])        # in buffer: nothing sent
+        self.assertEqual(self.poll(59), [33])      # 3 above the band
+        self.assertEqual(self.poll(50), [29])      # 4 below the band
+        self.assertEqual(self.manager.daily.value, 54.67)
+
+    def test_temp_map_follows_curve(self):
+        self.make(control_type="TempMap", temp_map={40: 20, 50: 40, 60: 80})
+        self.ipmi.take()
+        self.assertEqual(self.poll(45, 45, 52), [20, 40])
+
+    def test_cutoff_releases_once_and_resumes_with_hysteresis(self):
+        self.make()
+        self.ipmi.take()
+        self.assertEqual(self.poll(66), ["auto"])
+        self.assertTrue(self.manager.in_cutoff)
+        self.assertEqual(self.poll(64, 61, 66), [])  # still above resume point: no repeats
+        self.assertEqual(self.poll(60), ["manual", 100])  # resume at 100% (still above band)
+        self.assertEqual(self.poll(50), [96])             # then adjust down as normal
+        self.assertFalse(self.manager.in_cutoff)
+
+    def test_cutoff_at_exact_limit_does_not_trigger(self):
+        self.make()
+        self.ipmi.take()
+        self.poll(65)
+        self.assertFalse(self.manager.in_cutoff)
+
+    def test_failed_release_retried(self):
+        self.make()
+        self.ipmi.take()
+        original = self.ipmi.__call__
+        self.controller._run = lambda cmd: False if cmd == fm.IPMI_ENABLE_AUTO else original(cmd)
+        self.poll(70, 70)
+        self.assertIsNone(self.controller.manual)
+        self.controller._run = self.ipmi
+        self.assertEqual(self.poll(70), ["auto"])
+        self.assertFalse(self.controller.manual)
+
+    def test_failed_speed_command_retried_next_poll(self):
+        self.make()
+        self.ipmi.take()
+        self.ipmi.fail_speeds = True
+        self.assertEqual(self.poll(59), [33])
+        self.assertEqual(self.controller.speed, 30)
+        self.ipmi.fail_speeds = False
+        self.assertEqual(self.poll(59), [33])
+        self.assertEqual(self.controller.speed, 33)
+
+    def test_sensor_failure_hands_control_to_bmc_and_recovers(self):
+        self.make()
+        self.ipmi.take()
+        self.assertEqual(self.poll(RuntimeError("gone"), RuntimeError("gone")), ["auto"])
+        self.assertEqual(self.manager.sensor_failures, 2)
+        self.assertEqual(self.poll(55), ["manual", 30])   # retake at startup-speed baseline
+        self.assertEqual(self.manager.sensor_failures, 0)
+        self.assertEqual(self.manager.daily.value, 55.0)  # failed reads not averaged
+
+    def test_sensor_failure_limit_exits(self):
+        self.make()
+        self.temps.extend([RuntimeError("gone")] * fm.SENSOR_FAILURE_LIMIT)
+        for _ in range(fm.SENSOR_FAILURE_LIMIT - 1):
+            self.manager.poll()
+        with self.assertRaises(RuntimeError):
+            self.manager.poll()
+
+    def test_stats_written(self):
+        self.make(collect_stats=True)
+        with self.assertLogs(fm.stats_log, "INFO") as logs:
+            self.poll(55, 66)
+        self.assertEqual([r.getMessage() for r in logs.records], ["30,55", ",66"])
+
+
+class MainTest(TempDirTest):
+    def setUp(self):
+        super().setUp()
+        self.ipmi = FakeIpmi()
+        self._patches = [(fm, "run_ipmi", fm.run_ipmi), (fm, "run", fm.run),
+                         (fm.shutil, "which", fm.shutil.which)]
+        fm.run_ipmi = self.ipmi
+        fm.shutil.which = lambda name: "/usr/bin/" + name
+        self.addCleanup(self._restore)
+
+    def _restore(self):
+        for obj, name, value in self._patches:
+            setattr(obj, name, value)
+        for logger in (fm.log, fm.stats_log):
+            for handler in list(logger.handlers):
+                if not isinstance(handler, logging.NullHandler):
+                    logger.removeHandler(handler)
+                    handler.close()
+
+    def config(self, replace=None):
+        text = BASE_CONFIG.format(tm=self.write("x.tm", "40,20\n"))
+        text = text.replace("LogDirectory = /tmp", f"LogDirectory = {self.dir}/log")
+        for old, new in (replace or {}).items():
+            text = text.replace(old, new)
+        return self.write("x.conf", text)
+
+    def test_invalid_config_exits_1(self):
+        path = self.config({"PollInterval = 2": "PollInterval = 0"})
+        self.assertEqual(fm.main(["-C", path]), 1)
+        self.assertEqual(self.ipmi.calls, [])
+
+    def test_percent_in_config_is_literal(self):
+        path = self.config({"LogName = fm.log": "LogName = fm-100%.log"})
+        self.assertEqual(fm.load_settings(path).log_name, "fm-100%.log")
+
+    def test_missing_ipmitool_exits_1(self):
+        fm.shutil.which = lambda name: None
+        self.assertEqual(fm.main(["-C", self.config()]), 1)
+
+    def test_crash_exits_1_and_releases(self):
+        def crash(settings, controller):
+            controller.take_control(30)
+            raise RuntimeError("boom")
+        fm.run = crash
+        self.assertEqual(fm.main(["-C", self.config()]), 1)
+        self.assertEqual(self.ipmi.calls, ["manual", 30, "auto"])
+
+    def test_sigterm_exit_releases(self):
+        def stopped(settings, controller):
+            controller.take_control(30)
+            fm.handle_sigterm(None, None)
+        fm.run = stopped
+        with self.assertRaises(SystemExit) as cm:
+            fm.main(["-C", self.config()])
+        self.assertEqual(cm.exception.code, 0)
+        self.assertEqual(self.ipmi.calls, ["manual", 30, "auto"])
+        with open(os.path.join(self.dir, "log", "fm.log")) as f:
+            self.assertIn("Fan Manager stopped", f.read())
 
 
 if __name__ == "__main__":

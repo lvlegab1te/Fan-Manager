@@ -44,11 +44,18 @@ The `ipmitool raw 0x30 0x30 ...` fan commands are not supported on every iDRAC f
    - install the program to `/opt/fan-manager/` and link it as `/usr/bin/fan-manager`
    - load the `ipmi_devintf` and `ipmi_si` kernel modules, now and at boot
      (`/etc/modules-load.d/fan-manager.conf`)
-   - install and enable the `fan-manager` systemd service (it does not start it)
+   - install and enable the `fan-manager` systemd service (it does not start it), pointing
+     its fan-control safety net at wherever `ipmitool` is installed
 
 5. Edit `/etc/fan-manager/conf.d/default.conf`. Each option is described in the file.
-   If you change `LogDirectory` or `StatsDirectory`, also update `ReadWritePaths` in
-   `/etc/systemd/system/fan-manager.service` and run `sudo systemctl daemon-reload`.
+   If you change `LogDirectory` or `StatsDirectory`, the service also needs permission to
+   write there. Run `sudo systemctl edit fan-manager` and add:
+
+       [Service]
+       ReadWritePaths=/your/log/folder
+
+   Don't edit `/etc/systemd/system/fan-manager.service` itself: the installer replaces it
+   on every install and upgrade, while `systemctl edit` changes are kept.
 
 6. Start the service:
 
@@ -88,6 +95,8 @@ else is needed.
 - Above `HighTempCutOff` the BMC is given control until the temperature falls by
   `CutOffHysteresis` degrees; manual control then resumes at 100%.
 - If the process hangs (e.g. a stuck ipmitool call), the systemd watchdog restarts it.
+- If the CPU temperature can't be read, the BMC is given control until readings return;
+  after 10 failed reads in a row the service exits and systemd restarts it.
 - If the service fails repeatedly it stops retrying, leaving the fans under BMC control.
 
 # Tests
