@@ -1,11 +1,30 @@
 [Unit]
 Description=Fan Manager Service
+After=systemd-modules-load.service
+# If it keeps failing, stop retrying and leave the fans under BMC control
+StartLimitIntervalSec=300
+StartLimitBurst=5
 
 [Service]
-Type=simple
+Type=notify
+NotifyAccess=main
 WorkingDirectory=/etc/fan-manager
 ExecStart=/usr/bin/python3 /usr/bin/fan-manager
+# Always hand fan control back to the BMC, however the process ended (crash, kill, watchdog)
+ExecStopPost=-/usr/bin/ipmitool raw 0x30 0x30 0x01 0x01
 Restart=on-failure
+RestartSec=10
+TimeoutStopSec=30
+# The process pings the watchdog every few seconds; if it hangs, systemd kills and restarts it
+WatchdogSec=60
+
+# Hardening (ipmitool needs /dev/ipmi0, so devices are left visible)
+NoNewPrivileges=yes
+ProtectSystem=strict
+ProtectHome=yes
+PrivateTmp=yes
+# Update this if you change LogDirectory/StatsDirectory in the config
+ReadWritePaths=/var/log/fan-manager
 
 [Install]
 WantedBy=multi-user.target
