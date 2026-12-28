@@ -96,7 +96,8 @@ else is needed.
 - **TempMap**: a fan curve read from a `temp,fanspeed` file (see `conf.d/default.tm`).
 
 ## Tuning the PI controller
-Watch `/var/log/fan-manager/fan-manager.log` under a typical load, then:
+Turn on `CollectStats` and watch `/var/log/fan-manager/fan-manager.log` or the stats CSV
+(which includes the smoothed temperature and the P and I terms) under a typical load, then:
 - Fan speed swinging up and down, or temperature overshooting the target: lower `Ki` first,
   then `Kp`.
 - Temperature slow to come back to the target after a load change: raise `Ki`.
@@ -104,6 +105,43 @@ Watch `/var/log/fan-manager/fan-manager.log` under a typical load, then:
 - Fan speed jittering by a few % all the time: raise `Smoothing` or `Buffer`.
 
 Change one value at a time and give each change several minutes.
+
+# Temperature sensors
+Temperatures come from the CPU sensor drivers (`coretemp` on Intel, `k10temp`/`zenpower` on
+AMD), one device per CPU, using the per-core readings:
+- `TemperatureCalculation = Max`: the hottest core across all CPUs.
+- `TemperatureCalculation = Avg`: the average across CPUs of each CPU's hottest core.
+
+Intel's package sensor and AMD's `Tctl` (which can read 10-20°C high) are ignored. Without a
+CPU sensor driver, all thermal zones are used instead. The sensors in use are logged at
+startup, and a warning is logged if they change while running.
+
+# Monitoring
+**Status**: while the service runs, `fan-manager --status` shows its current state:
+
+    $ fan-manager --status
+    Fan Manager: running, updated 1s ago
+      Mode:         manual control (TargetTempWithBuffer, ShiftBy=pi)
+      Temperature:  58°C (Max), smoothed 57.6°C, target 60±2°C
+      Fan speed:    34%
+      Averages:     24hr 52.1°C, 1hr 55.3°C
+      PI terms:     P 0.0, I 34.2
+      Cutoff:       75°C (resumes at 70°C)
+      Sensors:      coretemp: 2 CPU(s), 24 core sensor(s)
+      Uptime:       2h 0m (pid 1234)
+
+`fan-manager --status --json` prints the same as JSON, for scripts or a Home Assistant
+`command_line` sensor. Exit codes: 0 running, 1 not updating, 3 not running.
+
+**Stats CSV**: with `CollectStats = true`, a row per poll goes to
+`/var/log/fan-manager/fan-manager.csv`:
+`timestamp,fan_speed,temp,mode,smoothed,target,p_term,i_term`. A CSV from an older version
+(with fewer columns) is rotated out on startup, so columns never mix within a file.
+
+**Prometheus**: set `PrometheusFile` in the `[Monitoring]` section to a `.prom` file in
+node_exporter's textfile directory (see the comments in `default.conf`). Metrics include
+`fan_manager_temperature_celsius`, `fan_manager_fan_speed_percent`,
+`fan_manager_mode{mode="..."}`, the averages, and the PI terms.
 
 # Safety
 - Fan control is handed back to the BMC whenever the service stops, including on a crash,

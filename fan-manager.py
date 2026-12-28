@@ -9,6 +9,7 @@ Control is handed back to the BMC on exit and above HighTempCutOff.
 import argparse
 import configparser
 import glob
+import json
 import logging
 import logging.handlers
 import math
@@ -30,6 +31,9 @@ WATCHDOG_PING_EVERY = 5     # seconds between systemd watchdog pings while sleep
 SENSOR_FAILURE_LIMIT = 10   # failed temperature reads in a row before giving up and exiting
 
 CPU_HWMON_NAMES = ("coretemp", "k10temp", "zenpower")
+HWMON_GLOB = "/sys/class/hwmon/hwmon*"
+THERMAL_ZONE_GLOB = "/sys/class/thermal/thermal_zone*/temp"
+DEFAULT_STATUS_FILE = "/run/fan-manager/status.json"
 CONTROL_TYPES = ("TargetTempWithBuffer", "TempMap")
 TEMP_CALCULATIONS = ("Max", "Avg")
 SHIFT_BY = ("pi", "distance", "one")
@@ -156,30 +160,66 @@ def _read_millidegrees(path):
     return value
 
 
+def _read_label(input_path):
+    try:
+        with open(input_path[:-len("_input")] + "_label") as f:
+            return f.read().strip()
+    except OSError:
+        return ""
+
+
+def _core_inputs(inputs):
+    """Pick a CPU's per-core sensors. Package sensors (Intel "Package id N") and AMD's Tctl
+    (which can be offset 10-20C above the real temperature) are left out when per-core or
+    per-die readings exist."""
+    labelled = [(path, _read_label(path)) for path in inputs]
+    cores = [path for path, label in labelled
+             if label.startswith(("Core", "Tccd")) or label == "Tdie"]
+    return cores or inputs
+
+
 def find_temp_sensors():
-    """Return (source, [paths]). Prefers CPU hwmon drivers, falls back to thermal zones."""
-    paths = []
-    for hwmon in sorted(glob.glob("/sys/class/hwmon/hwmon*")):
+    """Return (description, [[paths for CPU 1], [paths for CPU 2], ...]).
+
+    Uses the CPU hwmon drivers (one device per CPU); without them, each thermal zone is
+    treated as its own sensor group.
+    """
+    groups, drivers = [], []
+    for hwmon in sorted(glob.glob(HWMON_GLOB)):
         try:
             with open(os.path.join(hwmon, "name")) as f:
                 name = f.read().strip()
         except OSError:
             continue
         if name in CPU_HWMON_NAMES:
-            paths.extend(sorted(glob.glob(os.path.join(hwmon, "temp*_input"))))
-    if paths:
-        return "hwmon", paths
-    return "thermal_zone", sorted(glob.glob("/sys/class/thermal/thermal_zone*/temp"))
+            inputs = sorted(glob.glob(os.path.join(hwmon, "temp*_input")))
+            if inputs:
+                groups.append(_core_inputs(inputs))
+                drivers.append(name)
+    if groups:
+        sensors = sum(len(g) for g in groups)
+        return (f"{'/'.join(sorted(set(drivers)))}: {len(groups)} CPU(s), "
+                f"{sensors} core sensor(s)"), groups
+    zones = sorted(glob.glob(THERMAL_ZONE_GLOB))
+    return f"thermal_zone: {len(zones)} zone(s)", [[zone] for zone in zones]
 
 
 def read_cpu_temp(calculation):
-    source, paths = find_temp_sensors()
-    temps = [t for t in (_read_millidegrees(p) for p in paths) if t is not None]
-    if not temps:
-        raise RuntimeError(f"No readable CPU temperature sensors found (looked in {source})")
+    """Return (temp, sensor description).
+
+    Max: hottest core across all CPUs. Avg: average across CPUs of each CPU's hottest core.
+    """
+    description, groups = find_temp_sensors()
+    per_cpu = []
+    for paths in groups:
+        temps = [t for t in (_read_millidegrees(p) for p in paths) if t is not None]
+        if temps:
+            per_cpu.append(max(temps))
+    if not per_cpu:
+        raise RuntimeError(f"No readable CPU temperature sensors found ({description})")
     if calculation == "Max":
-        return int(max(temps) / 1000)
-    return int(sum(temps) / len(temps) / 1000)
+        return int(max(per_cpu) / 1000), description
+    return int(sum(per_cpu) / len(per_cpu) / 1000), description
 
 
 class RollingAverage:
@@ -192,6 +232,10 @@ class RollingAverage:
             self._total -= self._values[0]
         self._values.append(value)
         self._total += value
+
+    @property
+    def count(self):
+        return len(self._values)
 
     @property
     def value(self):
@@ -237,6 +281,7 @@ class PIController:
         self.alpha = self.dt / (settings.smoothing + self.dt)
         self.smoothed = None
         self.integral = None
+        self.p_term = 0.0
 
     def reset(self):
         """Start again from the fans' actual speed, e.g. after the BMC had control."""
@@ -264,7 +309,8 @@ class PIController:
         if not ((output > 100 and error > 0) or (output < self.min_speed and error < 0)):
             self.integral = clamp(integral, self.min_speed)
 
-        return int(round(clamp(self.kp * error + self.integral, self.min_speed)))
+        self.p_term = self.kp * error
+        return int(round(clamp(self.p_term + self.integral, self.min_speed)))
 
 
 def temp_map_speed(temp, temp_map, settings):
@@ -392,13 +438,23 @@ def load_settings(path, control_type=None, temp_calculation=None):
     s.log_directory = raw("Logging", "LogDirectory", _REQUIRED)
     s.log_name = raw("Logging", "LogName", _REQUIRED)
     s.max_log_size = integer("Logging", "MaxLogSize", 1, 1024)
-    s.log_files_to_keep = integer("Logging", "LogFilesToKeep", 0, 1000)
+    # At least 1: Python's rotating log handler never rotates when keeping 0 old files
+    s.log_files_to_keep = integer("Logging", "LogFilesToKeep", 1, 1000)
     s.collect_stats = boolean("Logging", "CollectStats", False)
     if s.collect_stats:
         s.stats_directory = raw("Logging", "StatsDirectory", _REQUIRED)
         s.stats_name = raw("Logging", "StatsName", _REQUIRED)
         s.stats_max_log_size = integer("Logging", "StatsMaxLogSize", 1, 1024)
-        s.stats_files_to_keep = integer("Logging", "StatsLogFilesToKeep", 0, 1000)
+        s.stats_files_to_keep = integer("Logging", "StatsLogFilesToKeep", 1, 1000)
+
+    s.status_file = raw("Monitoring", "StatusFile", DEFAULT_STATUS_FILE)
+    s.prometheus_file = raw("Monitoring", "PrometheusFile", "")
+    for key, value in (("StatusFile", s.status_file), ("PrometheusFile", s.prometheus_file)):
+        if value and not os.path.isabs(value):
+            raise ConfigError(f"[Monitoring] {key} must be an absolute path, got {value!r}")
+    if s.prometheus_file and not s.prometheus_file.endswith(".prom"):
+        raise ConfigError("[Monitoring] PrometheusFile must end in .prom "
+                          "(node_exporter only reads *.prom files)")
     return s
 
 
@@ -406,12 +462,23 @@ def load_settings(path, control_type=None, temp_calculation=None):
 # Logging
 # --------------------------------------------------------------------------
 
+STATS_HEADER = "timestamp,fan_speed,temp,mode,smoothed,target,p_term,i_term"
+
+
 class CsvRotatingFileHandler(logging.handlers.RotatingFileHandler):
-    """Rotating handler that writes a header line at the top of every new file."""
+    """Rotating handler that writes a header line at the top of every new file.
+
+    An existing file with a different header (e.g. from an older version with fewer
+    columns) is rotated out first, so columns never mix within one file.
+    """
 
     def __init__(self, *args, header, **kwargs):
         self._header = header
         super().__init__(*args, **kwargs)
+        with open(self.baseFilename) as f:
+            first_line = f.readline().rstrip("\n")
+        if first_line != header:
+            self.doRollover()
 
     def _open(self):
         stream = super()._open()
@@ -436,7 +503,7 @@ def setup_logging(s):
         stats_handler = CsvRotatingFileHandler(
             os.path.join(s.stats_directory, s.stats_name),
             maxBytes=s.stats_max_log_size * 1024 * 1024, backupCount=s.stats_files_to_keep,
-            header="timestamp,fan_speed,temp")
+            header=STATS_HEADER)
         stats_handler.setFormatter(logging.Formatter("%(asctime)s,%(message)s",
                                                      "%Y-%m-%d %H:%M:%S"))
         stats_log.addHandler(stats_handler)
@@ -464,7 +531,126 @@ def parse_args(argv=None):
                         help="Path to Configuration File")
     parser.add_argument("--TemperatureCalculation", "-A", default=None, choices=TEMP_CALCULATIONS,
                         help="Value to use for Temperature calculation (overrides config file)")
+    parser.add_argument("--status", action="store_true",
+                        help="Show the running service's status and exit")
+    parser.add_argument("--json", action="store_true",
+                        help="With --status, print the raw status as JSON")
     return parser.parse_args(argv)
+
+
+def _format_age(seconds):
+    seconds = int(seconds)
+    if seconds < 120:
+        return f"{seconds}s"
+    minutes, hours, days = seconds // 60, seconds // 3600, seconds // 86400
+    if days:
+        return f"{days}d {hours % 24}h"
+    if hours:
+        return f"{hours}h {minutes % 60}m"
+    return f"{minutes}m"
+
+
+def show_status(args):
+    """Print the status written by the running service.
+
+    Exit codes: 0 running, 1 status stale or unreadable, 3 not running.
+    """
+    try:
+        path = load_settings(args.ConfigFile).status_file
+    except ConfigError:
+        path = DEFAULT_STATUS_FILE
+    if not path:
+        print("The status file is turned off ([Monitoring] StatusFile is empty)")
+        return 1
+    try:
+        with open(path) as f:
+            st = json.load(f)
+        age = time.time() - st["updated"]
+    except FileNotFoundError:
+        print(f"Fan Manager is not running (no status file at {path})")
+        return 3
+    except (OSError, ValueError, KeyError, TypeError) as e:
+        print(f"Can not read status file {path}: {e}")
+        return 1
+
+    stale = age > max(3 * st.get("poll_interval", 2), 30)
+    if args.json:
+        print(json.dumps(st, indent=2))
+        return 1 if stale else 0
+
+    def deg(value):
+        return "-" if value is None else f"{value}°C"
+
+    modes = {"manual": "manual control", "cutoff": "BMC control (above HighTempCutOff)",
+             "sensor-failure": "BMC control (temperature unreadable)",
+             "bmc": "BMC control (could not take manual control)"}
+    control = st.get("control_type", "?")
+    if st.get("shift_by"):
+        control += f", ShiftBy={st['shift_by']}"
+    state = f"NOT UPDATING, last update {_format_age(age)} ago" if stale else \
+        f"running, updated {_format_age(age)} ago"
+    print(f"Fan Manager: {state}")
+    print(f"  Mode:         {modes.get(st.get('mode'), st.get('mode'))} ({control})")
+    temp_line = f"{deg(st.get('temp'))} ({st.get('temp_calculation')})"
+    if st.get("smoothed") is not None:
+        temp_line += f", smoothed {deg(st['smoothed'])}"
+    if st.get("target") is not None:
+        temp_line += f", target {st['target']}±{st.get('buffer')}°C"
+    print(f"  Temperature:  {temp_line}")
+    print(f"  Fan speed:    {'-' if st.get('fan_speed') is None else str(st['fan_speed']) + '%'}")
+    print(f"  Averages:     24hr {deg(st.get('avg_24h'))}, "
+          f"{st.get('recent_window')} {deg(st.get('avg_recent'))}")
+    if st.get("i_term") is not None:
+        print(f"  PI terms:     P {st.get('p_term')}, I {st['i_term']}")
+    print(f"  Cutoff:       {deg(st.get('high_temp_cutoff'))} "
+          f"(resumes at {deg(st.get('resume_below'))})")
+    print(f"  Sensors:      {st.get('sensors')}")
+    if st.get("sensor_failures"):
+        print(f"  Failed reads: {st['sensor_failures']} in a row")
+    if st.get("started"):
+        print(f"  Uptime:       {_format_age(st['updated'] - st['started'])} (pid {st.get('pid')})")
+    return 1 if stale else 0
+
+
+def write_atomic(path, text):
+    """Write a file so readers never see it half-written."""
+    os.makedirs(os.path.dirname(path), exist_ok=True)
+    tmp = path + ".tmp"
+    with open(tmp, "w") as f:
+        f.write(text)
+    os.replace(tmp, path)
+
+
+MODES = ("manual", "cutoff", "sensor-failure", "bmc")
+
+# (metric name, status key, help text)
+PROMETHEUS_GAUGES = (
+    ("temperature_celsius", "temp", "CPU temperature used for control"),
+    ("temperature_smoothed_celsius", "smoothed", "Smoothed temperature used by the PI controller"),
+    ("target_temperature_celsius", "target", "TargetTemp setting"),
+    ("fan_speed_percent", "fan_speed", "Fan speed set by Fan Manager (absent under BMC control)"),
+    ("temperature_avg_24h_celsius", "avg_24h", "Average temperature over the last 24 hours"),
+    ("temperature_avg_recent_celsius", "avg_recent", "Average temperature over RecentTime"),
+    ("high_temp_cutoff_celsius", "high_temp_cutoff", "HighTempCutOff setting"),
+    ("pi_proportional_percent", "p_term", "PI controller proportional term"),
+    ("pi_integral_percent", "i_term", "PI controller integral term"),
+    ("sensor_failures", "sensor_failures", "Failed temperature reads in a row"),
+    ("start_time_seconds", "started", "Unix time Fan Manager started"),
+    ("last_update_seconds", "updated", "Unix time of the last poll"),
+)
+
+
+def prometheus_text(status):
+    lines = []
+    for name, key, help_text in PROMETHEUS_GAUGES:
+        if status.get(key) is not None:
+            lines += [f"# HELP fan_manager_{name} {help_text}",
+                      f"# TYPE fan_manager_{name} gauge",
+                      f"fan_manager_{name} {status[key]}"]
+    lines += ["# HELP fan_manager_mode Current control mode (1 for the active mode)",
+              "# TYPE fan_manager_mode gauge"]
+    lines += [f'fan_manager_mode{{mode="{m}"}} {int(status["mode"] == m)}' for m in MODES]
+    return "\n".join(lines) + "\n"
 
 
 class FanManager:
@@ -480,13 +666,15 @@ class FanManager:
         self.resume_below = settings.high_temp_cutoff - settings.cutoff_hysteresis
         self.in_cutoff = False
         self.sensor_failures = 0
+        self.sensor_source = None
+        self.started = time.time()
+        self._publish_failed = set()
         self.pi = (PIController(settings) if settings.control_type == "TargetTempWithBuffer"
                    and settings.shift_by == "pi" else None)
 
     def start(self):
-        source, paths = find_temp_sensors()
-        log.info("Starting Fan Manager: %s control, %s temp from %d %s sensor(s)",
-                 self.s.control_type, self.s.temp_calculation, len(paths), source)
+        log.info("Starting Fan Manager: %s control, %s temp",
+                 self.s.control_type, self.s.temp_calculation)
         if not self.controller.take_control(self.s.startup_speed):
             log.error("Could not take manual fan control at startup, will retry")
 
@@ -494,10 +682,18 @@ class FanManager:
         if self.controller.manual is not False:
             self.controller.release()
 
+    @property
+    def mode(self):
+        if self.sensor_failures:
+            return "sensor-failure"
+        if self.in_cutoff:
+            return "cutoff"
+        return "manual" if self.controller.manual else "bmc"
+
     def poll(self):
         s, controller = self.s, self.controller
         try:
-            temp = self.read_temp()
+            temp, source = self.read_temp()
         except RuntimeError as e:
             self.sensor_failures += 1
             if self.sensor_failures >= SENSOR_FAILURE_LIMIT:
@@ -506,7 +702,14 @@ class FanManager:
             log.error("Can not read temperature (%d/%d): %s - fan control is with the BMC",
                       self.sensor_failures, SENSOR_FAILURE_LIMIT, e)
             self._hand_to_bmc()
+            self.publish(None)
             return
+        if self.sensor_source is None:
+            log.info("Reading temperatures from %s", source)
+        elif source != self.sensor_source:
+            log.warning("Temperature sensors changed: now %s (was %s)", source,
+                        self.sensor_source)
+        self.sensor_source = source
         if self.sensor_failures:
             log.info("Temperature readings restored, resuming control")
             self.sensor_failures = 0
@@ -548,8 +751,57 @@ class FanManager:
 
         log.info("Temp: %s\t%s\t24hr Avg: %s\t%s Avg: %s",
                  temp, status, self.daily.value, self.recent_label, self.recent.value)
+        snapshot = self.publish(temp)
         if s.collect_stats:
-            stats_log.info("%s,%s", controller.speed if controller.manual else "", temp)
+            row = [snapshot[k] for k in ("fan_speed", "temp", "mode", "smoothed", "target",
+                                         "p_term", "i_term")]
+            stats_log.info("%s", ",".join("" if v is None else str(v) for v in row))
+
+    def snapshot(self, temp):
+        s, pi, controller = self.s, self.pi, self.controller
+        target_mode = s.control_type == "TargetTempWithBuffer"
+        have_temps = temp is not None or self.daily.count > 0
+        return {
+            "updated": round(time.time(), 3),
+            "started": round(self.started, 3),
+            "pid": os.getpid(),
+            "poll_interval": s.poll_interval,
+            "mode": self.mode,
+            "control_type": s.control_type,
+            "shift_by": s.shift_by if target_mode else None,
+            "temp_calculation": s.temp_calculation,
+            "temp": temp,
+            "smoothed": round(pi.smoothed, 1) if pi and pi.smoothed is not None else None,
+            "target": s.target_temp if target_mode else None,
+            "buffer": s.buffer if target_mode else None,
+            "fan_speed": controller.speed if controller.manual else None,
+            "avg_24h": self.daily.value if have_temps else None,
+            "avg_recent": self.recent.value if have_temps else None,
+            "recent_window": self.recent_label,
+            "high_temp_cutoff": s.high_temp_cutoff,
+            "resume_below": self.resume_below,
+            "p_term": round(pi.p_term, 2) if pi and pi.integral is not None else None,
+            "i_term": round(pi.integral, 2) if pi and pi.integral is not None else None,
+            "sensors": self.sensor_source,
+            "sensor_failures": self.sensor_failures,
+        }
+
+    def publish(self, temp):
+        """Write the status file and Prometheus metrics; return the snapshot."""
+        snapshot = self.snapshot(temp)
+        outputs = ((self.s.status_file, lambda: json.dumps(snapshot, indent=2) + "\n"),
+                   (self.s.prometheus_file, lambda: prometheus_text(snapshot)))
+        for path, render in outputs:
+            if not path:
+                continue
+            try:
+                write_atomic(path, render())
+                self._publish_failed.discard(path)
+            except OSError as e:
+                if path not in self._publish_failed:   # log once, not every poll
+                    log.error("Can not write %s: %s", path, e)
+                    self._publish_failed.add(path)
+        return snapshot
 
 
 def run(settings, controller):
@@ -563,6 +815,8 @@ def run(settings, controller):
 
 def main(argv=None):
     args = parse_args(argv)
+    if args.status:
+        return show_status(args)
     try:
         settings = load_settings(args.ConfigFile, args.ControlType, args.TemperatureCalculation)
     except ConfigError as e:

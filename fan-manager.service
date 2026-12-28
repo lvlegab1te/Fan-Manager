@@ -28,6 +28,8 @@ PrivateTmp=yes
 #   sudo systemctl edit fan-manager    ->   [Service]  ReadWritePaths=/your/folder
 # Don't edit this file: install.sh replaces it on every install/upgrade.
 ReadWritePaths=/var/log/fan-manager
+# /run/fan-manager, for the status file read by "fan-manager --status"
+RuntimeDirectory=fan-manager
 
 [Install]
 WantedBy=multi-user.target

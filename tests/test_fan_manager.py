@@ -1,8 +1,12 @@
+import contextlib
 import importlib.util
+import io
+import json
 import logging
 import os
 import tempfile
 import textwrap
+import time
 import unittest
 from types import SimpleNamespace
 
@@ -239,6 +243,22 @@ class SettingsTest(TempDirTest):
         s = fm.load_settings(path)
         self.assertEqual((s.shift_by, s.kp, s.ki, s.smoothing), ("pi", 5.0, 0.08, 10.0))
 
+    def test_monitoring_settings(self):
+        s = fm.load_settings(self.config())
+        self.assertEqual((s.status_file, s.prometheus_file), (fm.DEFAULT_STATUS_FILE, ""))
+        for section in ("PrometheusFile = relative/x.prom", "PrometheusFile = /tmp/x.txt",
+                        "StatusFile = status.json"):
+            with self.subTest(section=section):
+                with self.assertRaises(fm.ConfigError):
+                    fm.load_settings(self.config(append="\n[Monitoring]\n" + section + "\n"))
+        s = fm.load_settings(self.config(append="\n[Monitoring]\nStatusFile =\n"))
+        self.assertEqual(s.status_file, "")
+
+    def test_keeping_zero_log_files_rejected(self):
+        # Python's rotating handler never rotates with 0 backups, so the log would grow forever
+        with self.assertRaises(fm.ConfigError):
+            fm.load_settings(self.config({"LogFilesToKeep = 5": "LogFilesToKeep = 0"}))
+
     def test_missing_option(self):
         with self.assertRaises(fm.ConfigError):
             fm.load_settings(self.config({"HighTempCutOff = 65": ""}))
@@ -348,7 +368,7 @@ def loop_settings(**overrides):
         temp_calculation="Max", high_temp_cutoff=65, cutoff_hysteresis=5,
         min_fan_speed=15, startup_speed=30, poll_interval=2, recent_time=3600,
         control_type="TargetTempWithBuffer", target_temp=55, buffer=1, shift_by="distance",
-        collect_stats=False)
+        collect_stats=False, status_file="", prometheus_file="")
     for key, value in overrides.items():
         setattr(s, key, value)
     return s
@@ -359,12 +379,13 @@ class FanManagerLoopTest(unittest.TestCase):
         self.ipmi = FakeIpmi()
         self.controller = fm.FanController(self.ipmi)
         self.temps = []
+        self.source = "coretemp: 2 CPU(s), 24 core sensor(s)"
 
         def read_temp():
             value = self.temps.pop(0)
             if isinstance(value, Exception):
                 raise value
-            return value
+            return value, self.source
         self.manager = fm.FanManager(loop_settings(**overrides), self.controller, read_temp)
         self.manager.start()
         return self.manager
@@ -468,7 +489,8 @@ class FanManagerLoopTest(unittest.TestCase):
         self.make(collect_stats=True)
         with self.assertLogs(fm.stats_log, "INFO") as logs:
             self.poll(55, 66)
-        self.assertEqual([r.getMessage() for r in logs.records], ["30,55", ",66"])
+        self.assertEqual([r.getMessage() for r in logs.records],
+                         ["30,55,manual,,55,,", ",66,cutoff,,55,,"])
 
 
 class MainTest(TempDirTest):
@@ -529,6 +551,236 @@ class MainTest(TempDirTest):
         self.assertEqual(self.ipmi.calls, ["manual", 30, "auto"])
         with open(os.path.join(self.dir, "log", "fm.log")) as f:
             self.assertIn("Fan Manager stopped", f.read())
+
+
+class SensorTest(TempDirTest):
+    def setUp(self):
+        super().setUp()
+        self._globs = (fm.HWMON_GLOB, fm.THERMAL_ZONE_GLOB)
+        fm.HWMON_GLOB = os.path.join(self.dir, "hwmon", "hwmon*")
+        fm.THERMAL_ZONE_GLOB = os.path.join(self.dir, "thermal", "thermal_zone*", "temp")
+        self.addCleanup(self._restore)
+
+    def _restore(self):
+        fm.HWMON_GLOB, fm.THERMAL_ZONE_GLOB = self._globs
+
+    def hwmon(self, index, name, sensors):
+        """sensors: list of (label, millidegrees or None for unreadable)."""
+        d = os.path.join(self.dir, "hwmon", f"hwmon{index}")
+        os.makedirs(d)
+        self.write(os.path.join(d, "name"), name + "\n")
+        for n, (label, value) in enumerate(sensors, 1):
+            if label:
+                self.write(os.path.join(d, f"temp{n}_label"), label + "\n")
+            self.write(os.path.join(d, f"temp{n}_input"),
+                       "garbage" if value is None else f"{value}\n")
+
+    def zone(self, index, value):
+        d = os.path.join(self.dir, "thermal", f"thermal_zone{index}")
+        os.makedirs(d)
+        self.write(os.path.join(d, "temp"), f"{value}\n")
+
+    def dual_xeon(self):
+        self.hwmon(0, "coretemp", [("Package id 0", 70000), ("Core 0", 50000), ("Core 1", 60000)])
+        self.hwmon(1, "coretemp", [("Package id 1", 66000), ("Core 0", 40000), ("Core 1", 45000)])
+        self.hwmon(2, "acpitz", [("", 90000)])     # not a CPU driver: ignored
+
+    def test_max_is_hottest_core_without_package(self):
+        self.dual_xeon()
+        self.assertEqual(fm.read_cpu_temp("Max"),
+                         (60, "coretemp: 2 CPU(s), 4 core sensor(s)"))
+
+    def test_avg_is_mean_of_each_cpus_hottest_core(self):
+        self.dual_xeon()
+        self.assertEqual(fm.read_cpu_temp("Avg")[0], 52)    # (60 + 45) / 2
+
+    def test_amd_ignores_offset_tctl(self):
+        self.hwmon(0, "k10temp", [("Tctl", 80000), ("Tdie", 60000), ("Tccd1", 58000)])
+        self.assertEqual(fm.read_cpu_temp("Max")[0], 60)
+
+    def test_unlabelled_sensors_all_used(self):
+        self.hwmon(0, "coretemp", [("", 50000), ("", 55000)])
+        self.assertEqual(fm.read_cpu_temp("Max")[0], 55)
+
+    def test_unreadable_sensor_skipped(self):
+        self.hwmon(0, "coretemp", [("Core 0", None), ("Core 1", 48000)])
+        self.assertEqual(fm.read_cpu_temp("Max")[0], 48)
+
+    def test_thermal_zone_fallback(self):
+        self.zone(0, 40000)
+        self.zone(12, 50000)                 # two-digit zones are found too
+        self.assertEqual(fm.read_cpu_temp("Max"), (50, "thermal_zone: 2 zone(s)"))
+        self.assertEqual(fm.read_cpu_temp("Avg")[0], 45)
+
+    def test_no_sensors(self):
+        with self.assertRaises(RuntimeError):
+            fm.read_cpu_temp("Max")
+
+
+class CsvHandlerTest(TempDirTest):
+    def test_old_format_file_rotated_before_new_columns(self):
+        path = self.write("stats.csv", "timestamp,fan_speed,temp\n2026-01-01 00:00:00,30,55\n")
+        handler = fm.CsvRotatingFileHandler(path, maxBytes=10**6, backupCount=2,
+                                            header=fm.STATS_HEADER)
+        handler.close()
+        with open(path) as f:
+            self.assertEqual(f.read(), fm.STATS_HEADER + "\n")
+        with open(path + ".1") as f:
+            self.assertTrue(f.read().startswith("timestamp,fan_speed,temp\n2026"))
+
+    def test_matching_file_appended(self):
+        path = self.write("stats.csv", fm.STATS_HEADER + "\nrow\n")
+        fm.CsvRotatingFileHandler(path, maxBytes=10**6, backupCount=2,
+                                  header=fm.STATS_HEADER).close()
+        self.assertFalse(os.path.exists(path + ".1"))
+
+    def test_new_file_gets_header(self):
+        path = os.path.join(self.dir, "new.csv")
+        fm.CsvRotatingFileHandler(path, maxBytes=10**6, backupCount=2,
+                                  header=fm.STATS_HEADER).close()
+        with open(path) as f:
+            self.assertEqual(f.read(), fm.STATS_HEADER + "\n")
+
+
+class MonitoringTest(TempDirTest):
+    def make(self, **overrides):
+        overrides.setdefault("status_file", os.path.join(self.dir, "run", "status.json"))
+        overrides.setdefault("prometheus_file", os.path.join(self.dir, "fan-manager.prom"))
+        self.ipmi = FakeIpmi()
+        self.temps = []
+        self.source = "coretemp: 2 CPU(s), 24 core sensor(s)"
+        self.manager = fm.FanManager(loop_settings(**overrides), fm.FanController(self.ipmi),
+                                     lambda: (self.temps.pop(0), self.source))
+        self.manager.start()
+
+    def status(self):
+        with open(self.manager.s.status_file) as f:
+            return json.load(f)
+
+    def test_status_file(self):
+        self.make(shift_by="pi", kp=5, ki=0.08, smoothing=0)
+        self.temps.append(59)
+        self.manager.poll()
+        st = self.status()
+        self.assertEqual({k: st[k] for k in ("mode", "temp", "fan_speed", "smoothed", "target",
+                                             "p_term", "sensors", "sensor_failures")},
+                         {"mode": "manual", "temp": 59, "fan_speed": 45, "smoothed": 59.0,
+                          "target": 55, "p_term": 15.0, "sensors": self.source,
+                          "sensor_failures": 0})
+
+    def test_status_during_sensor_failure_and_cutoff(self):
+        self.make()
+        self.temps.append(RuntimeError("gone"))
+        self.manager.read_temp = lambda: (_ for _ in ()).throw(RuntimeError("gone"))
+        self.manager.poll()
+        self.assertEqual((self.status()["mode"], self.status()["temp"],
+                          self.status()["fan_speed"]), ("sensor-failure", None, None))
+        self.manager.read_temp = lambda: (70, self.source)
+        self.manager.poll()
+        self.assertEqual(self.status()["mode"], "cutoff")
+
+    def test_prometheus_file(self):
+        self.make()
+        self.temps.append(57)
+        self.manager.poll()
+        with open(self.manager.s.prometheus_file) as f:
+            text = f.read()
+        self.assertIn("fan_manager_temperature_celsius 57\n", text)
+        self.assertIn("fan_manager_fan_speed_percent 31\n", text)
+        self.assertIn('fan_manager_mode{mode="manual"} 1\n', text)
+        self.assertIn('fan_manager_mode{mode="cutoff"} 0\n', text)
+        self.assertNotIn("pi_integral", text)                # not in pi mode: left out
+        self.assertFalse(os.path.exists(self.manager.s.prometheus_file + ".tmp"))
+
+    def test_disabled_outputs_write_nothing(self):
+        self.make(status_file="", prometheus_file="")
+        self.temps.append(55)
+        self.manager.poll()
+        self.assertEqual(os.listdir(self.dir), [])
+
+    def test_write_error_logged_once(self):
+        blocker = self.write("blocker", "")       # a file where a directory should be
+        self.make(status_file=os.path.join(blocker, "status.json"), prometheus_file="")
+        self.temps.extend([55, 55, 55])
+        with self.assertLogs(fm.log, "ERROR") as logs:
+            for _ in range(3):
+                self.manager.poll()
+        self.assertEqual(len(logs.records), 1)
+
+    def test_sensor_change_logged(self):
+        self.make()
+        self.temps.extend([55, 55])
+        with self.assertLogs(fm.log, "INFO") as logs:
+            self.manager.poll()
+            self.source = "thermal_zone: 3 zone(s)"
+            self.manager.poll()
+        messages = [r.getMessage() for r in logs.records]
+        self.assertIn("Reading temperatures from coretemp: 2 CPU(s), 24 core sensor(s)", messages)
+        self.assertIn("Temperature sensors changed: now thermal_zone: 3 zone(s) "
+                      "(was coretemp: 2 CPU(s), 24 core sensor(s))", messages)
+
+    def test_stats_row_in_pi_mode(self):
+        self.make(shift_by="pi", kp=5, ki=0.08, smoothing=0, collect_stats=True,
+                  status_file="", prometheus_file="")
+        self.temps.append(59)
+        with self.assertLogs(fm.stats_log, "INFO") as logs:
+            self.manager.poll()
+        self.assertEqual(logs.records[0].getMessage(), "45,59,manual,59.0,55,15.0,30.48")
+
+
+class StatusCommandTest(TempDirTest):
+    def config(self, status_file):
+        text = BASE_CONFIG.format(tm=self.write("x.tm", "40,20\n"))
+        text += f"\n[Monitoring]\nStatusFile = {status_file}\n"
+        return self.write("x.conf", text)
+
+    def status(self, *extra, updated_ago=1, **fields):
+        path = os.path.join(self.dir, "status.json")
+        updated = time.time() - updated_ago
+        st = {"updated": updated, "started": updated - 7200, "pid": 42,
+              "poll_interval": 2, "mode": "manual", "control_type": "TargetTempWithBuffer",
+              "shift_by": "pi", "temp_calculation": "Max", "temp": 58, "smoothed": 57.6,
+              "target": 60, "buffer": 2, "fan_speed": 34, "avg_24h": 52.1, "avg_recent": 55.3,
+              "recent_window": "1hr", "high_temp_cutoff": 75, "resume_below": 70,
+              "p_term": 0.0, "i_term": 34.2, "sensors": "coretemp: 2 CPU(s), 24 core sensor(s)",
+              "sensor_failures": 0}
+        st.update(fields)
+        with open(path, "w") as f:
+            json.dump(st, f)
+        out = io.StringIO()
+        with contextlib.redirect_stdout(out):
+            code = fm.main(["--status", "-C", self.config(path), *extra])
+        return code, out.getvalue()
+
+    def test_running(self):
+        code, out = self.status()
+        self.assertEqual(code, 0)
+        self.assertIn("Fan Manager: running, updated 1s ago", out)
+        self.assertIn("58°C (Max), smoothed 57.6°C, target 60±2°C", out)
+        self.assertIn("Fan speed:    34%", out)
+        self.assertIn("PI terms:     P 0.0, I 34.2", out)
+        self.assertIn("Uptime:       2h 0m (pid 42)", out)
+
+    def test_stale(self):
+        code, out = self.status(updated_ago=600)
+        self.assertEqual(code, 1)
+        self.assertIn("NOT UPDATING, last update 10m ago", out)
+
+    def test_bmc_modes(self):
+        code, out = self.status(mode="cutoff", fan_speed=None)
+        self.assertIn("BMC control (above HighTempCutOff)", out)
+        self.assertIn("Fan speed:    -", out)
+
+    def test_json(self):
+        code, out = self.status("--json")
+        self.assertEqual((code, json.loads(out)["fan_speed"]), (0, 34))
+
+    def test_not_running(self):
+        out = io.StringIO()
+        with contextlib.redirect_stdout(out):
+            code = fm.main(["--status", "-C", self.config(os.path.join(self.dir, "none.json"))])
+        self.assertEqual(code, 3)
+        self.assertIn("not running", out.getvalue())
 
 
 if __name__ == "__main__":
