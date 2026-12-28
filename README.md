@@ -12,24 +12,70 @@ The `ipmitool raw 0x30 0x30 ...` fan commands are not supported on every iDRAC f
 `ipmitool raw 0x30 0x30 0x01 0x00` works on your server before relying on this.
 
 # Install
-Run the included installer from the cloned repo as root:
+1. Install the dependencies, for example:
 
+       sudo apt install ipmitool python3     # Debian / Ubuntu / Proxmox
+       sudo dnf install ipmitool python3     # Fedora / RHEL
+
+2. Clone the repo:
+
+       git clone https://github.com/lvlegab1te/Fan-Manager.git
+       cd Fan-Manager
+
+3. Check that your iDRAC accepts the fan commands. This enables manual control, sets the
+   fans to 30%, then hands control back to the BMC:
+
+       sudo modprobe -a ipmi_devintf ipmi_si
+       sudo ipmitool raw 0x30 0x30 0x01 0x00
+       sudo ipmitool raw 0x30 0x30 0x02 0xff 0x1e
+       sudo ipmitool raw 0x30 0x30 0x01 0x01
+
+   If these commands fail, Fan-Manager will not work on this server.
+
+4. Run the installer as root:
+
+       sudo ./install.sh
+
+   This will:
+   - check that it is running as root and that `ipmitool` and python3 3.7+ are installed
+   - create `/etc/fan-manager/conf.d/`, `/opt/fan-manager/` and `/var/log/fan-manager/`
+   - copy the default config into `/etc/fan-manager/conf.d/`. An existing config is never
+     overwritten; if the default has changed, it is saved alongside as `default.conf.new`
+   - install the program to `/opt/fan-manager/` and link it as `/usr/bin/fan-manager`
+   - load the `ipmi_devintf` and `ipmi_si` kernel modules, now and at boot
+     (`/etc/modules-load.d/fan-manager.conf`)
+   - install and enable the `fan-manager` systemd service (it does not start it)
+
+5. Edit `/etc/fan-manager/conf.d/default.conf`. Each option is described in the file.
+   If you change `LogDirectory` or `StatsDirectory`, also update `ReadWritePaths` in
+   `/etc/systemd/system/fan-manager.service` and run `sudo systemctl daemon-reload`.
+
+6. Start the service:
+
+       sudo systemctl start fan-manager
+
+7. Check that it is running:
+
+       systemctl status fan-manager
+       tail -f /var/log/fan-manager/fan-manager.log
+
+   Logs go to `/var/log/fan-manager/fan-manager.log`. Startup errors, such as an invalid
+   config, go to the journal: `journalctl -u fan-manager`.
+
+## Upgrading
+Pull the latest code and run the installer again, then restart the service:
+
+    git pull
     sudo ./install.sh
+    sudo systemctl restart fan-manager
 
-This will:
-- create `/etc/fan-manager/conf.d/`, `/opt/fan-manager/` and `/var/log/fan-manager/`
-- copy the default config into `/etc/fan-manager/conf.d/`. An existing config is never
-  overwritten; if the default has changed, it is saved alongside as `default.conf.new`
-- install the program to `/opt/fan-manager/` and link it as `/usr/bin/fan-manager`
-- load the `ipmi_devintf` and `ipmi_si` kernel modules, now and at boot
-- install and enable the `fan-manager` systemd service
+Your config is kept. If the installer reports a `default.conf.new`, compare it with your
+`default.conf` and copy across any new options you want (missing new options use their
+defaults).
 
-Configure via `/etc/fan-manager/conf.d/default.conf`, then start with
-
-    systemctl start fan-manager
-
-Logs go to `/var/log/fan-manager/fan-manager.log`; startup errors (such as an invalid config)
-go to the journal: `journalctl -u fan-manager`.
+Upgrading from a version that installed into `/etc/fan-manager/bin/`: the installer
+removes the old files from there and moves the program to `/opt/fan-manager/`. Nothing
+else is needed.
 
 # Control types
 - **TargetTempWithBuffer**: raises or lowers the fan speed each poll to hold
